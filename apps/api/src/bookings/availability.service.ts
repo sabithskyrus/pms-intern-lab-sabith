@@ -1,10 +1,10 @@
 import { Inject, Injectable } from "@nestjs/common"
-import { and, eq, inArray } from "drizzle-orm"
-import { addDays, eachNight, overlaps } from "@pms/domain"
+import { eq, sql } from "drizzle-orm"
 import type { Database } from "@pms/db"
-import { bookings, roomBlocks, rooms } from "@pms/db"
-import { occupyingStatuses } from "@pms/domain"
+import { roomTypes } from "@pms/db"
+import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
+import { roomIsFree } from "./inventory"
 
 export interface DayAvailability {
   date: string
@@ -16,55 +16,35 @@ export interface DayAvailability {
 export class AvailabilityService {
   constructor(@Inject(DRIZZLE) private readonly db: Database) {}
 
+  /**
+   * Rooms of a category that are free on each night in [from, to).
+   *
+   * Uses `roomIsFree`, the very predicate the booking engine uses to pick a room, so the
+   * endpoint cannot advertise a room the engine would refuse (blocked, out of order, held
+   * by an unexpired hold) or hide one it would sell (checkout day, expired hold). A room
+   * that is both booked and blocked is one room, not two, because the count is over rooms.
+   *
+   * These are per-night counts. Nothing here promises that the SAME room is free for all
+   * nights of a multi-night stay; only the booking engine decides that.
+   */
   async forRange(roomTypeId: number, from: string, to: string): Promise<DayAvailability[]> {
-    const candidates = await this.db
-      .select({ id: rooms.id })
-      .from(rooms)
-      .where(and(eq(rooms.roomTypeId, roomTypeId), eq(rooms.status, "in_service")))
+    const [type] = await this.db
+      .select({ id: roomTypes.id })
+      .from(roomTypes)
+      .where(eq(roomTypes.id, roomTypeId))
+    if (!type) throw new DomainError("room_type_not_found", "Room category not found", 404)
 
-    const ids = candidates.map((c) => c.id)
-    if (ids.length === 0) return []
+    const rows = await this.db.execute<{ date: string; total: number; available: number }>(sql`
+      select
+        to_char(n.night, 'YYYY-MM-DD') as date,
+        (select count(*) from rooms r
+          where r.room_type_id = ${roomTypeId} and r.status = 'in_service')::int as total,
+        (select count(*) from rooms r
+          where r.room_type_id = ${roomTypeId} and ${roomIsFree(sql`n.night`, sql`(n.night + 1)`)})::int as available
+      from (select d::date as night
+            from generate_series(${from}::date, ${to}::date - 1, interval '1 day') d) n
+      order by n.night`)
 
-    const [stays, blocks] = await Promise.all([
-      this.db
-        .select({
-          roomId: bookings.roomId,
-          checkIn: bookings.checkIn,
-          checkOut: bookings.checkOut,
-          status: bookings.status,
-          holdExpiresAt: bookings.holdExpiresAt,
-        })
-        .from(bookings)
-        .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
-      this.db
-        .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
-        .from(roomBlocks)
-        .where(inArray(roomBlocks.roomId, ids)),
-    ])
-
-    const now = new Date()
-
-    return eachNight(from, to).map((night) => {
-      const day = { from: night, to: addDays(night, 1) }
-      // A room is unavailable if it is either occupied or blocked. Count rooms,
-      // not reservations: a room with both must only be subtracted once, and an
-      // expired hold must not hold anything.
-      const busy = new Set<number>()
-
-      for (const stay of stays) {
-        if (stay.roomId === null) continue
-        if (stay.status === "hold" && stay.holdExpiresAt && stay.holdExpiresAt <= now) continue
-        if (overlaps(day, { from: stay.checkIn, to: stay.checkOut })) busy.add(stay.roomId)
-      }
-      for (const block of blocks) {
-        if (overlaps(day, { from: block.startsOn, to: block.endsOn })) busy.add(block.roomId)
-      }
-
-      return {
-        date: night,
-        total: ids.length,
-        available: Math.max(0, ids.length - busy.size),
-      }
-    })
+    return rows.map((r) => ({ date: r.date, total: r.total, available: r.available }))
   }
 }

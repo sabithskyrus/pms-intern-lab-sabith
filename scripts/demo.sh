@@ -58,7 +58,7 @@ for code in 201 409 500; do
   n=$(grep -lx "$code" /tmp/pms_burst/code_* 2>/dev/null | wc -l || true)
   printf '  HTTP %s: %s\n' "$code" "$n"
 done
-printf 'expected: 3x201 and 5x409 sold_out. A 500 means the exclusion constraint fired and nobody mapped it.\n'
+printf 'expected: 3x201 and 5x409 room_unavailable (reason sold_out). A 500 means the exclusion constraint fired and nobody mapped it.\n'
 echo
 reseed
 echo "demo data reset."

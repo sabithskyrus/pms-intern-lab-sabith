@@ -30,3 +30,10 @@ export function eachNight(from: string, to: string): string[] {
   }
   return out
 }
+
+/** True for a real calendar day in YYYY-MM-DD form ("2026-02-31" is not one). */
+export function isRealDate(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false
+  const dt = new Date(`${iso}T00:00:00Z`)
+  return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === iso
+}

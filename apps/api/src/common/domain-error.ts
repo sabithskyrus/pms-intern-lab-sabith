@@ -9,3 +9,11 @@ export class DomainError extends Error {
     this.name = "DomainError"
   }
 }
+
+/** 422 with per-field messages, in the same shape the zod filter produces. */
+export class ValidationError extends DomainError {
+  constructor(issues: { path: string; message: string }[]) {
+    super("validation_error", "Request failed validation", 422, issues)
+    this.name = "ValidationError"
+  }
+}

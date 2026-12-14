@@ -2,6 +2,7 @@ import { ArgumentsHost, Catch, ExceptionFilter, HttpException, Logger } from "@n
 import type { FastifyReply } from "fastify"
 import { ZodError } from "zod"
 import { DomainError } from "./domain-error"
+import { pgErrorOf } from "./pg-errors"
 
 @Catch()
 export class DomainExceptionFilter implements ExceptionFilter {
@@ -39,10 +40,29 @@ export class DomainExceptionFilter implements ExceptionFilter {
       )
     }
 
-    const pg = exception as { code?: string; message?: string; constraint?: string }
-    this.logger.error(
-      `unhandled ${pg.code ?? "error"} ${pg.constraint ?? ""}: ${pg.message ?? String(exception)}`,
-    )
+    // Fastify's own errors (malformed JSON, payload too large, ...) carry a 4xx statusCode.
+    const fastifyStatus = (exception as { statusCode?: unknown })?.statusCode
+    if (typeof fastifyStatus === "number" && fastifyStatus >= 400 && fastifyStatus < 500) {
+      return reply.status(fastifyStatus === 400 ? 422 : fastifyStatus).send({
+        error: fastifyStatus === 400 ? "validation_error" : "http_error",
+        message: (exception as Error).message,
+      })
+    }
+
+    // Last line of defence. The services map expected conflicts themselves; this only
+    // keeps a constraint that fired anyway from turning into a 500 for the guest.
+    const pg = pgErrorOf(exception)
+    if (pg?.code === "23P01") {
+      const blocked = pg.constraint === "room_blocks_no_overlap"
+      return reply.status(409).send({
+        error: blocked ? "room_blocked" : "room_unavailable",
+        message: blocked ? "Room is already blocked for those dates" : "Room is not available for those dates",
+      })
+    }
+    if (pg?.code === "22007" || pg?.code === "22008" || pg?.code === "22P02") {
+      return reply.status(422).send({ error: "validation_error", message: "Malformed value in request" })
+    }
+    this.logger.error(`unhandled ${pg?.code ?? "error"} ${pg?.constraint ?? ""}: ${pg?.message ?? String(exception)}`)
 
     return reply.status(500).send({
       error: "internal_error",

@@ -4,6 +4,11 @@ import { z } from "zod"
 export const isoDate = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD")
+  .refine((v) => {
+    // "2026-02-31" matches the shape but is not a day; Date.UTC would silently roll it over.
+    const dt = new Date(`${v}T00:00:00Z`)
+    return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === v
+  }, "not a real calendar date")
 
 export const bookingStatuses = [
   "hold",
@@ -30,9 +35,9 @@ const guestInput = z.object({
 })
 
 /**
- * NOTE (task D2): this schema checks types only.
- * It does not enforce checkOut > checkIn, the booking horizon, or the max stay.
- * Add those rules — and return 422, not 500 — before the service touches the DB.
+ * Shape only. The stay rules (checkOut > checkIn, not in the past, MAX_STAY_NIGHTS,
+ * MAX_BOOKING_HORIZON_DAYS) need the property-local "today", so they live in
+ * `stayIssues()` in @pms/domain and run in the service before the DB is touched.
  */
 export const createBookingInput = z.object({
   roomTypeId: z.number().int().positive(),
@@ -53,11 +58,25 @@ export const listBookingsQuery = z.object({
   status: bookingStatus.optional(),
 })
 
-export const availabilityQuery = z.object({
-  roomTypeId: z.coerce.number().int().positive(),
-  from: isoDate,
-  to: isoDate,
-})
+/** Longest window the availability endpoint will compute in one call. */
+export const MAX_AVAILABILITY_NIGHTS = 366
+
+export const availabilityQuery = z
+  .object({
+    roomTypeId: z.coerce.number().int().positive(),
+    from: isoDate,
+    to: isoDate,
+  })
+  .superRefine((q, ctx) => {
+    if (q.to <= q.from) {
+      ctx.addIssue({ code: "custom", path: ["to"], message: "`to` must be after `from`" })
+      return
+    }
+    const nights = Math.round((Date.parse(q.to) - Date.parse(q.from)) / 86_400_000)
+    if (nights > MAX_AVAILABILITY_NIGHTS) {
+      ctx.addIssue({ code: "custom", path: ["to"], message: `range exceeds ${MAX_AVAILABILITY_NIGHTS} nights` })
+    }
+  })
 
 export const bookingEventTypes = [
   "created",
@@ -127,10 +146,16 @@ export const transitionInput = z.object({
   reason: z.string().trim().max(500).optional(),
 })
 
-export const createBlockInput = z.object({
-  roomId: z.number().int().positive(),
-  startsOn: isoDate,
-  endsOn: isoDate,
-  reason: z.string().trim().min(1).max(160),
-})
+export const createBlockInput = z
+  .object({
+    roomId: z.number().int().positive(),
+    startsOn: isoDate,
+    endsOn: isoDate,
+    reason: z.string().trim().min(1).max(160),
+  })
+  .superRefine((b, ctx) => {
+    if (b.endsOn <= b.startsOn) {
+      ctx.addIssue({ code: "custom", path: ["endsOn"], message: "`endsOn` must be after `startsOn`" })
+    }
+  })
 export type CreateBlockInput = z.infer<typeof createBlockInput>
